@@ -52,6 +52,23 @@ create table blogs (
   created_at timestamptz default now()
 );
 
+create table works (
+  id uuid default uuid_generate_v4() primary key,
+  slug text not null unique,
+  title text not null,
+  excerpt text not null default '',
+  content jsonb not null default '{}'::jsonb,
+  thumbnail_asset_id uuid references assets(id),
+  year int,
+  category text,
+  tags text[] default array[]::text[],
+  published boolean not null default true,
+  published_at date,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+create index works_published_idx on works (published, year, published_at);
+
 # Step-by-Step Implementation Guide
 작성해 줄 파이썬 코드(migrate.py)의 로직은 다음과 같아야 해:
 
