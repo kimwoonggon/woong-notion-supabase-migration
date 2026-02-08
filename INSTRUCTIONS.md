@@ -2,7 +2,7 @@
 너는 Python 백엔드 엔지니어이자 데이터 마이그레이션 전문가야.
 
 # Objective
-현재 연결된 Notion MCP를 통해 나의 Notion 워크스페이스에서 특정 날짜 이후의 게시글 데이터를 가져와서, 나의 Supabase 데이터베이스로 마이그레이션하는 Python 스크립트를 작성해줘.
+현재 연결된 Notion MCP를 통해 나의 Notion 워크스페이스에서 특정 날짜 이후의 게시글 데이터를 가져와서, 나의 Supabase 데이터베이스로 마이그레이션하는 Python 스크립트를 작성해줘. 이때, **데이터의 로컬 스냅샷 저장(Local First)**, **병렬 이미지 다운로드**, **HTML 변환 계층**, 그리고 **보안 정보 마스킹(Redaction)** 기능이 포함되어야 함.
 
 # Context & Constraints
 1. **Source (Notion)**: 
@@ -17,10 +17,13 @@
      관련 key는 .env.local 파일에 저장되어 있음.
    - **Storage**: 'images' 라는 버킷에 이미지를 업로드해야 함.
 
-3. **Critical Requirement (Image Handling)**:
-   - Notion API가 주는 이미지 URL은 1시간 뒤 만료됨.
-   - 따라서 스크립트는 반드시 이미지를 다운로드 -> Supabase Storage에 업로드 -> 반환된 Public URL을 사용해야 함.
-   - 업로드된 이미지는 아래 제공하는 `assets` 테이블에도 메타데이터를 등록해야 함.
+3. **Critical Requirement (Advanced Features)**:
+   - **Image Handling**: Notion API의 단기 URL 문제를 해결하기 위해 반드시 이미지를 다운로드 -> Supabase Storage 업로드 -> 영구 Public URL로 교체 과정 필요.
+   - **Parallel Downloading**: `ThreadPoolExecutor` 등을 사용하여 본문 내 이미지를 병렬로 효율적으로 다운로드해야 함.
+   - **Local First**: 모든 데이터는 먼저 `data/[slug]/` 디렉토리에 로컬 스냅샷(`content.json`, images)으로 저장되어야 함.
+   - **HTML Conversion**: 프론트엔드 소비를 위해 Notion Block들을 시맨틱 HTML 태그(p, h1-h3, code, table, lists 등)로 변환하여 저장함.
+   - **Security Redaction**: 본문이나 제목에 포함된 API Key(OpenAI, Notion, Supabase 등)는 자동으로 탐지하여 `[REDACTED]` 처리해야 함.
+   - **Incremental Sync**: `--skip-existing` 플래그를 통해 이미 처리된 페이지는 건너뛸 수 있어야 함.
 
 # Database Schema (PostgreSQL)
 내 Supabase DB 스키마는 다음과 같아. 이 구조에 맞춰서 데이터를 넣어야 해.
@@ -42,7 +45,7 @@ create table blogs (
   id uuid default uuid_generate_v4() primary key,
   slug text not null unique,
   title text not null,
-  content jsonb not null default '{}'::jsonb, -- Notion Block 리스트가 JSON으로 들어감
+  content jsonb not null default '{}'::jsonb, -- {"html": "<p>...</p>"} 형식으로 저장
   cover_asset_id uuid references assets(id), -- Assets 테이블의 ID를 참조
   published boolean not null default true,
   published_at date,
@@ -52,28 +55,19 @@ create table blogs (
 # Step-by-Step Implementation Guide
 작성해 줄 파이썬 코드(migrate.py)의 로직은 다음과 같아야 해:
 
-Setup: notion-client, supabase 라이브러리 사용 설정.
-
-Fetch: Notion에서 created_time >= start_date and created_time <= end_date 필터로 페이지 검색.
-
-Image Processor 함수 구현:
-
-입력: 이미지 URL
-
-동작: 이미지 다운로드 -> Supabase Storage 'images' 버킷에 업로드 -> assets 테이블에 메타데이터 INSERT -> asset_id 반환.
-
-Content Processor:
-
-페이지의 Block들을 순회하며 image 타입의 블록을 찾음.
-
-위 Image Processor를 사용하여 이미지를 Supabase에 올리고, Block 데이터 내의 url을 Supabase의 영구적인 URL로 교체 (또는 asset_id 추가).
-
-Insert Blog:
-
-커버 이미지가 있다면 Image Processor로 처리하여 cover_asset_id 확보.
-
-제목, Slug(python-slugify 사용), 처리된 Content(JSON), cover_asset_id를 blogs 테이블에 INSERT.
-
-동시에 notion에서 다운 받은 내용들은 Local에도 저장이 되어야 해 
+1. **Setup**: `notion-client`, `supabase`, `python-dotenv`, `python-slugify` 라이브러리 설정.
+2. **Fetch**: Notion에서 `created_time` 필터로 페이지 검색.
+3. **Local Snapshot (Phase 1)**: 모든 페이지 데이터를 `data/[slug]/content.json`에 저장하고 이미지를 로컬로 다운로드.
+4. **Image Processor**: 
+   - `BackgroundDownloader`를 통해 이미지를 병렬로 다운로드.
+   - Supabase Storage 'images' 버킷에 업로드 후 `assets` 테이블 메타데이터 등록.
+5. **Content Processor (HTML Conversion)**:
+   - `notion_to_html.py` 모듈을 사용하여 블록을 시맨틱 HTML로 변환.
+   - 변환 과정에서 `redact_secrets`를 호출하여 민감한 API Key(GPT, Notion 등)를 마스킹.
+   - 본문 내 이미지는 Supabase Public URL로 교체하여 저장.
+6. **Supabase Sync (Phase 2)**:
+   - `--mode` (all, crawl, sync) 지원.
+   - `--skip-existing` 지원 (로컬 파일 또는 Supabase DB 존재 시 건너뛰기).
+   - 최종 데이터를 `blogs` 테이블에 `{"html": "..."}` 스키마로 UPSERT.
 
 위 요구사항을 만족하는 완벽한 Python 코드를 작성해 줘. 에러 처리를 포함해서 바로 실행 가능하도록 만들어 줘.
